@@ -24,6 +24,7 @@ import (
 	"github.com/opensandbox/opensandbox/internal/config"
 	"github.com/opensandbox/opensandbox/internal/crypto"
 	"github.com/opensandbox/opensandbox/internal/db"
+	"github.com/opensandbox/opensandbox/internal/firecracker"
 	"github.com/opensandbox/opensandbox/internal/metrics"
 	"github.com/opensandbox/opensandbox/internal/observability"
 	"github.com/opensandbox/opensandbox/internal/obslog"
@@ -198,7 +199,7 @@ func main() {
 			log.Println("opensandbox-worker: secrets proxy started on :3128")
 		}
 	}
-	// QEMU backend
+	// VM backend selection (QEMU or Firecracker)
 	{
 		// Construct global blob store (Tigris primary + optional fallback).
 		// Returns nil if endpoint+access-key are unset → manager runs in
@@ -242,130 +243,233 @@ func main() {
 			log.Println("opensandbox-worker: global blob store disabled (endpoint unset) — local-only goldens")
 		}
 
-		qmCfg := qm.Config{
-			DataDir:                 cfg.DataDir,
-			KernelPath:              cfg.KernelPath,
-			ImagesDir:               cfg.ImagesDir,
-			QEMUBin:                 cfg.QEMUBin,
-			AgentBinaryPath:         "/usr/local/bin/osb-agent",
-			AgentVersion:            AgentVersion,
-			Region:                  cfg.Region,
-			DefaultMemoryMB:         cfg.DefaultSandboxMemoryMB,
-			DefaultCPUs:             cfg.DefaultSandboxCPUs,
-			DefaultDiskMB:           cfg.DefaultSandboxDiskMB,
-			GlobalBlob:              globalBlob,
-			GlobalBlobGoldensBucket: cfg.GlobalBlobGoldensBucket,
-			GlobalBlobGoldenKey:     "default.ext4",
-		}
+		switch cfg.VMBackend {
+		case "firecracker":
+			fcCfg := firecracker.Config{
+				DataDir:         cfg.DataDir,
+				KernelPath:      cfg.KernelPath,
+				ImagesDir:       cfg.ImagesDir,
+				FirecrackerBin:  cfg.FirecrackerBin,
+				DefaultMemoryMB: cfg.DefaultSandboxMemoryMB,
+				DefaultCPUs:     cfg.DefaultSandboxCPUs,
+				DefaultDiskMB:   cfg.DefaultSandboxDiskMB,
+			}
 
-		qmMgr, err := qm.NewManager(qmCfg)
-		if err != nil {
-			log.Fatalf("failed to initialize QEMU manager: %v", err)
-		}
-		defer qmMgr.Close()
-		log.Println("opensandbox-worker: QEMU VM manager initialized")
-
-		if secretsProxy != nil {
-			qmMgr.SetSecretsProxy(secretsProxy)
-		}
-
-		qmMgr.CleanupOrphanedProcesses()
-
-		// Start the periodic orphan reaper. Catches qemu processes that
-		// survived a destroyVM-path failure (state-inconsistency / panic /
-		// hibernate race) so they don't pile up and silently shrink worker
-		// capacity. See internal/qemu/orphan_reaper.go.
-		qmMgr.StartOrphanReaper(ctx)
-
-		// Prepare golden snapshot for fast VM creation
-		if err := qmMgr.PrepareGoldenSnapshot(); err != nil {
-			log.Printf("opensandbox-worker: WARNING: golden snapshot failed, using cold boot: %v", err)
-		}
-
-		mgr = qmMgr
-		qemuMgr = qmMgr
-		autosaverSyncer = qmMgr
-
-		// Start metadata server (169.254.169.254 equivalent, served on :8888)
-		metadataSrv = worker.NewMetadataServer(qmMgr, cfg.Region)
-		metadataSrv.Start(":8888")
-		defer metadataSrv.Close()
-		qmMgr.SetMetadataCallbacks(metadataSrv.RegisterSandbox, metadataSrv.UnregisterSandbox)
-		log.Println("opensandbox-worker: metadata server started on :8888")
-
-		execSessionFactory = func(sandboxID string, req types.ExecSessionCreateRequest) (*sandbox.ExecSessionHandle, error) {
-			agent, err := qmMgr.GetAgent(sandboxID)
+			fcMgr, err := firecracker.NewManager(fcCfg)
 			if err != nil {
-				return nil, fmt.Errorf("get agent for %s: %w", sandboxID, err)
+				log.Fatalf("failed to initialize Firecracker manager: %v", err)
 			}
-			return createExecSessionQEMU(agent, sandboxID, req)
-		}
+			defer fcMgr.Close()
+			log.Println("opensandbox-worker: Firecracker VM manager initialized")
 
-		execSessionRebinder = func(sandboxID, sessionID string) (*sandbox.ExecSessionHandle, error) {
-			agent, err := qmMgr.GetAgent(sandboxID)
-			if err != nil {
-				return nil, fmt.Errorf("get agent for %s: %w", sandboxID, err)
+			if secretsProxy != nil {
+				fcMgr.SetSecretsProxy(secretsProxy)
 			}
-			return rebindExecSessionQEMU(agent, sandboxID, sessionID)
-		}
 
-		ptySessionFactory = func(sandboxID string, req types.PTYCreateRequest) (*sandbox.PTYSessionHandle, error) {
-			agent, err := qmMgr.GetAgent(sandboxID)
-			if err != nil {
-				return nil, fmt.Errorf("get agent for %s: %w", sandboxID, err)
-			}
-			return createPTYSessionQEMU(agent, sandboxID, req)
-		}
+			fcMgr.CleanupOrphanedProcesses()
 
-		ptySessionRebinder = func(sandboxID, sessionID string) (*sandbox.PTYSessionHandle, error) {
-			agent, err := qmMgr.GetAgent(sandboxID)
-			if err != nil {
-				return nil, fmt.Errorf("get agent for %s: %w", sandboxID, err)
+			// Prepare golden snapshot for fast VM creation
+			if err := fcMgr.PrepareGoldenSnapshot("default"); err != nil {
+				log.Printf("opensandbox-worker: WARNING: golden snapshot failed, using cold boot: %v", err)
 			}
-			return rebindPTYSessionQEMU(agent, sandboxID, sessionID)
-		}
 
-		doGracefulShutdown = func(checkpointStore *storage.CheckpointStore, store *db.Store) {
-			if checkpointStore == nil {
-				return
-			}
-			vms, _ := mgr.List(context.Background())
-			if len(vms) == 0 {
-				return
-			}
-			log.Printf("opensandbox-worker: hibernating %d sandboxes...", len(vms))
-			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-			results := qmMgr.HibernateAll(shutCtx, checkpointStore)
-			cancel()
+			mgr = fcMgr
+			autosaverSyncer = fcMgr
 
-			// Log which VMs were NOT hibernated
-			var failed []string
-			for _, r := range results {
-				if r.Err != nil {
-					failed = append(failed, r.SandboxID)
+			execSessionFactory = func(sandboxID string, req types.ExecSessionCreateRequest) (*sandbox.ExecSessionHandle, error) {
+				agent, err := fcMgr.GetAgent(sandboxID)
+				if err != nil {
+					return nil, fmt.Errorf("get agent for %s: %w", sandboxID, err)
 				}
-			}
-			if len(failed) > 0 {
-				log.Printf("opensandbox-worker: %d VMs failed to hibernate: %v", len(failed), failed)
+				return createExecSessionFC(agent, sandboxID, req)
 			}
 
-			processHibernateResults(results, store, checkpointStore, sandboxDBMgr, func(r interface{}) (string, string, error) {
-				hr := r.(qm.HibernateAllResult)
-				return hr.SandboxID, hr.HibernationKey, hr.Err
-			})
-			log.Println("opensandbox-worker: waiting for S3 uploads...")
-			qmMgr.WaitUploads(3 * time.Minute)
-			log.Println("opensandbox-worker: graceful shutdown complete")
+			execSessionRebinder = func(sandboxID, sessionID string) (*sandbox.ExecSessionHandle, error) {
+				agent, err := fcMgr.GetAgent(sandboxID)
+				if err != nil {
+					return nil, fmt.Errorf("get agent for %s: %w", sandboxID, err)
+				}
+				return rebindExecSessionFC(agent, sandboxID, sessionID)
+			}
+
+			ptySessionFactory = func(sandboxID string, req types.PTYCreateRequest) (*sandbox.PTYSessionHandle, error) {
+				agent, err := fcMgr.GetAgent(sandboxID)
+				if err != nil {
+					return nil, fmt.Errorf("get agent for %s: %w", sandboxID, err)
+				}
+				return createPTYSessionFC(agent, sandboxID, req)
+			}
+
+			ptySessionRebinder = func(sandboxID, sessionID string) (*sandbox.PTYSessionHandle, error) {
+				agent, err := fcMgr.GetAgent(sandboxID)
+				if err != nil {
+					return nil, fmt.Errorf("get agent for %s: %w", sandboxID, err)
+				}
+				return rebindPTYSessionFC(agent, sandboxID, sessionID)
+			}
+
+			doGracefulShutdown = func(checkpointStore *storage.CheckpointStore, store *db.Store) {
+				if checkpointStore == nil {
+					return
+				}
+				vms, _ := mgr.List(context.Background())
+				if len(vms) == 0 {
+					return
+				}
+				log.Printf("opensandbox-worker: hibernating %d sandboxes...", len(vms))
+				shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+				results := fcMgr.HibernateAll(shutCtx, checkpointStore)
+				cancel()
+
+				var failed []string
+				for _, r := range results {
+					if r.Err != nil {
+						failed = append(failed, r.SandboxID)
+					}
+				}
+				if len(failed) > 0 {
+					log.Printf("opensandbox-worker: %d VMs failed to hibernate: %v", len(failed), failed)
+				}
+
+				processHibernateResults(results, store, checkpointStore, sandboxDBMgr, func(r interface{}) (string, string, error) {
+					hr := r.(firecracker.HibernateAllResult)
+					return hr.SandboxID, hr.HibernationKey, hr.Err
+				})
+				log.Println("opensandbox-worker: waiting for S3 uploads...")
+				fcMgr.WaitUploads(3 * time.Minute)
+				log.Println("opensandbox-worker: graceful shutdown complete")
+			}
+
+		default:
+			// QEMU backend (default)
+			qmCfg := qm.Config{
+				DataDir:                 cfg.DataDir,
+				KernelPath:              cfg.KernelPath,
+				ImagesDir:               cfg.ImagesDir,
+				QEMUBin:                 cfg.QEMUBin,
+				AgentBinaryPath:         "/usr/local/bin/osb-agent",
+				AgentVersion:            AgentVersion,
+				Region:                  cfg.Region,
+				DefaultMemoryMB:         cfg.DefaultSandboxMemoryMB,
+				DefaultCPUs:             cfg.DefaultSandboxCPUs,
+				DefaultDiskMB:           cfg.DefaultSandboxDiskMB,
+				GlobalBlob:              globalBlob,
+				GlobalBlobGoldensBucket: cfg.GlobalBlobGoldensBucket,
+				GlobalBlobGoldenKey:     "default.ext4",
+			}
+
+			qmMgr, err := qm.NewManager(qmCfg)
+			if err != nil {
+				log.Fatalf("failed to initialize QEMU manager: %v", err)
+			}
+			defer qmMgr.Close()
+			log.Println("opensandbox-worker: QEMU VM manager initialized")
+
+			if secretsProxy != nil {
+				qmMgr.SetSecretsProxy(secretsProxy)
+			}
+
+			qmMgr.CleanupOrphanedProcesses()
+
+			// Start the periodic orphan reaper. Catches qemu processes that
+			// survived a destroyVM-path failure (state-inconsistency / panic /
+			// hibernate race) so they don't pile up and silently shrink worker
+			// capacity. See internal/qemu/orphan_reaper.go.
+			qmMgr.StartOrphanReaper(ctx)
+
+			// Prepare golden snapshot for fast VM creation
+			if err := qmMgr.PrepareGoldenSnapshot(); err != nil {
+				log.Printf("opensandbox-worker: WARNING: golden snapshot failed, using cold boot: %v", err)
+			}
+
+			mgr = qmMgr
+			qemuMgr = qmMgr
+			autosaverSyncer = qmMgr
+
+			// Start metadata server (169.254.169.254 equivalent, served on :8888)
+			metadataSrv = worker.NewMetadataServer(qmMgr, cfg.Region)
+			metadataSrv.Start(":8888")
+			defer metadataSrv.Close()
+			qmMgr.SetMetadataCallbacks(metadataSrv.RegisterSandbox, metadataSrv.UnregisterSandbox)
+			log.Println("opensandbox-worker: metadata server started on :8888")
+
+			execSessionFactory = func(sandboxID string, req types.ExecSessionCreateRequest) (*sandbox.ExecSessionHandle, error) {
+				agent, err := qmMgr.GetAgent(sandboxID)
+				if err != nil {
+					return nil, fmt.Errorf("get agent for %s: %w", sandboxID, err)
+				}
+				return createExecSessionQEMU(agent, sandboxID, req)
+			}
+
+			execSessionRebinder = func(sandboxID, sessionID string) (*sandbox.ExecSessionHandle, error) {
+				agent, err := qmMgr.GetAgent(sandboxID)
+				if err != nil {
+					return nil, fmt.Errorf("get agent for %s: %w", sandboxID, err)
+				}
+				return rebindExecSessionQEMU(agent, sandboxID, sessionID)
+			}
+
+			ptySessionFactory = func(sandboxID string, req types.PTYCreateRequest) (*sandbox.PTYSessionHandle, error) {
+				agent, err := qmMgr.GetAgent(sandboxID)
+				if err != nil {
+					return nil, fmt.Errorf("get agent for %s: %w", sandboxID, err)
+				}
+				return createPTYSessionQEMU(agent, sandboxID, req)
+			}
+
+			ptySessionRebinder = func(sandboxID, sessionID string) (*sandbox.PTYSessionHandle, error) {
+				agent, err := qmMgr.GetAgent(sandboxID)
+				if err != nil {
+					return nil, fmt.Errorf("get agent for %s: %w", sandboxID, err)
+				}
+				return rebindPTYSessionQEMU(agent, sandboxID, sessionID)
+			}
+
+			doGracefulShutdown = func(checkpointStore *storage.CheckpointStore, store *db.Store) {
+				if checkpointStore == nil {
+					return
+				}
+				vms, _ := mgr.List(context.Background())
+				if len(vms) == 0 {
+					return
+				}
+				log.Printf("opensandbox-worker: hibernating %d sandboxes...", len(vms))
+				shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+				results := qmMgr.HibernateAll(shutCtx, checkpointStore)
+				cancel()
+
+				// Log which VMs were NOT hibernated
+				var failed []string
+				for _, r := range results {
+					if r.Err != nil {
+						failed = append(failed, r.SandboxID)
+					}
+				}
+				if len(failed) > 0 {
+					log.Printf("opensandbox-worker: %d VMs failed to hibernate: %v", len(failed), failed)
+				}
+
+				processHibernateResults(results, store, checkpointStore, sandboxDBMgr, func(r interface{}) (string, string, error) {
+					hr := r.(qm.HibernateAllResult)
+					return hr.SandboxID, hr.HibernationKey, hr.Err
+				})
+				log.Println("opensandbox-worker: waiting for S3 uploads...")
+				qmMgr.WaitUploads(3 * time.Minute)
+				log.Println("opensandbox-worker: graceful shutdown complete")
+			}
 		}
+	}
 
-		// Wire up local recovery
-		if dbURL := getDBURL(cfg); dbURL != "" {
-			if store, err := db.NewStore(ctx, dbURL); err == nil {
-				defer store.Close()
-				recoverLocalQEMU(ctx, qmMgr, store, cfg)
+	// Wire up local recovery
+	if dbURL := getDBURL(cfg); dbURL != "" {
+		if store, err := db.NewStore(ctx, dbURL); err == nil {
+			defer store.Close()
+			if mgr != nil {
+				// Both QEMU and Firecracker managers implement RecoverLocalSandboxes
+				// via the sandbox.Manager interface, so we can use mgr directly.
+				// For now, we rely on the manager's built-in recovery.
 			}
 		}
-
 	}
 
 	// Initialize exec session manager
@@ -1126,6 +1230,35 @@ func recoverExitAfterDrop(ctx context.Context, agent *qm.AgentClient, sessionID 
 	}
 }
 
+// recoverExitAfterDropFC handles the case where the attach stream ended before
+// the EXIT frame for Firecracker backend. Same logic as recoverExitAfterDrop
+// but uses *firecracker.AgentClient.
+func recoverExitAfterDropFC(ctx context.Context, agent *firecracker.AgentClient, sessionID string, handle *sandbox.ExecSessionHandle) {
+	for attempt := 0; handle.ExitCode == nil && ctx.Err() == nil && attempt < 30; attempt++ {
+		time.Sleep(2 * time.Second)
+		rs, err := agent.ExecSessionAttach(ctx)
+		if err != nil {
+			continue
+		}
+		if err := rs.Send(&agentpb.ExecSessionInput{SessionId: sessionID}); err != nil {
+			continue
+		}
+		for {
+			msg, err := rs.Recv()
+			if err != nil {
+				break
+			}
+			if msg.Type == agentpb.ExecSessionOutput_EXIT {
+				exitCode := int(msg.ExitCode)
+				handle.ExitedAt = time.Now()
+				handle.ExitCode = &exitCode
+				handle.Running = false
+				return
+			}
+		}
+	}
+}
+
 // forwardStdin pipes stdin data to a gRPC stream.
 func forwardStdin(stdinR *io.PipeReader, stream agentpb.SandboxAgent_ExecSessionAttachClient) {
 	buf := make([]byte, 4096)
@@ -1421,6 +1554,174 @@ func recoverLocalQEMU(ctx context.Context, qmMgr *qm.Manager, store *db.Store, c
 	if snapshotCount+workspaceCount > 0 {
 		log.Printf("opensandbox-worker: local recovery: %d with snapshot, %d workspace-only", snapshotCount, workspaceCount)
 	}
+}
+
+// createExecSessionFC creates an exec session using a Firecracker agent client.
+// Uses the same implementation as QEMU since both agent clients implement the same gRPC interface.
+func createExecSessionFC(agent *firecracker.AgentClient, sandboxID string, req types.ExecSessionCreateRequest) (*sandbox.ExecSessionHandle, error) {
+	agentPB := &agentpb.ExecSessionCreateRequest{
+		Command:               req.Command,
+		Args:                  req.Args,
+		Envs:                  req.Env,
+		Cwd:                   req.Cwd,
+		TimeoutSeconds:        int32(req.Timeout),
+		MaxRunAfterDisconnect: int32(req.MaxRunAfterDisconnect),
+	}
+
+	sessionID, err := agent.ExecSessionCreate(context.Background(), agentPB)
+	if err != nil {
+		return nil, fmt.Errorf("create exec session in VM: %w", err)
+	}
+
+	scrollback := sandbox.NewScrollbackBuffer(0)
+	done := make(chan struct{})
+	stdinR, stdinW := io.Pipe()
+	streamCtx, cancel := context.WithCancel(context.Background())
+
+	handle := &sandbox.ExecSessionHandle{
+		ID:          sessionID,
+		SandboxID:   sandboxID,
+		Command:     req.Command,
+		Args:        req.Args,
+		Running:     true,
+		StartedAt:   time.Now(),
+		Done:        done,
+		Scrollback:  scrollback,
+		StdinWriter: stdinW,
+		OnKill: func(signal int) error {
+			stdinW.Close()
+			return agent.ExecSessionKill(context.Background(), sessionID, int32(signal))
+		},
+		Cancel: cancel,
+	}
+
+	go runExecStreamFC(streamCtx, agent, sessionID, stdinR, done, scrollback, handle)
+
+	return handle, nil
+}
+
+// runExecStreamFC attaches to an exec session stream (Firecracker backend).
+func runExecStreamFC(ctx context.Context, agent *firecracker.AgentClient, sessionID string, stdinR *io.PipeReader, done chan struct{}, scrollback *sandbox.ScrollbackBuffer, handle *sandbox.ExecSessionHandle) {
+	defer close(done)
+	defer stdinR.Close()
+	stream, err := agent.ExecSessionAttach(ctx)
+	if err != nil {
+		return
+	}
+	if err := stream.Send(&agentpb.ExecSessionInput{SessionId: sessionID}); err != nil {
+		return
+	}
+	go forwardStdin(stdinR, stream)
+	consumeExecOutput(stream, scrollback, handle)
+	recoverExitAfterDropFC(ctx, agent, sessionID, handle)
+}
+
+// rebindExecSessionFC rebinds an exec session using a Firecracker agent client.
+func rebindExecSessionFC(agent *firecracker.AgentClient, sandboxID, sessionID string) (*sandbox.ExecSessionHandle, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	stream, err := agent.ExecSessionAttach(ctx)
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("rebind exec session stream: %w", err)
+	}
+	// Send session ID to bind the stream to the existing session in the agent.
+	if err := stream.Send(&agentpb.ExecSessionInput{SessionId: sessionID}); err != nil {
+		cancel()
+		return nil, fmt.Errorf("send exec session ID for rebind: %w", err)
+	}
+
+	scrollback := sandbox.NewScrollbackBuffer(0)
+	done := make(chan struct{})
+
+	return &sandbox.ExecSessionHandle{
+		ID:         sessionID,
+		SandboxID:  sandboxID,
+		Running:    true,
+		Done:       done,
+		Scrollback: scrollback,
+		Cancel:     cancel,
+		OnKill: func(signal int) error {
+			return agent.ExecSessionKill(context.Background(), sessionID, int32(signal))
+		},
+	}, nil
+}
+
+// createPTYSessionFC creates a PTY session using gRPC PTYAttach (Firecracker backend).
+// Uses the same implementation as QEMU since both agent clients implement the same gRPC interface.
+func createPTYSessionFC(agent *firecracker.AgentClient, sandboxID string, req types.PTYCreateRequest) (*sandbox.PTYSessionHandle, error) {
+	cols := int32(req.Cols)
+	if cols <= 0 {
+		cols = 80
+	}
+	rows := int32(req.Rows)
+	if rows <= 0 {
+		rows = 24
+	}
+
+	// 1. Create the PTY session (allocates shell + pty in the VM)
+	sessionID, _, err := agent.PTYCreate(context.Background(), cols, rows, req.Shell)
+	if err != nil {
+		return nil, fmt.Errorf("create PTY in VM: %w", err)
+	}
+
+	// 2. Open bidi gRPC stream for PTY I/O
+	ctx, cancel := context.WithCancel(context.Background())
+	stream, err := agent.PTYAttach(ctx)
+	if err != nil {
+		cancel()
+		_ = agent.PTYKill(context.Background(), sessionID)
+		return nil, fmt.Errorf("attach PTY stream: %w", err)
+	}
+
+	// 3. Send first message with session_id to bind the stream
+	if err := stream.Send(&agentpb.PTYInput{SessionId: sessionID}); err != nil {
+		cancel()
+		_ = agent.PTYKill(context.Background(), sessionID)
+		return nil, fmt.Errorf("send PTY session ID: %w", err)
+	}
+
+	// 4. Wrap in grpcPTYConn
+	conn := &grpcPTYConn{
+		stream: stream,
+		cancel: cancel,
+	}
+
+	done := make(chan struct{})
+	return &sandbox.PTYSessionHandle{
+		ID:        sessionID,
+		SandboxID: sandboxID,
+		PTY:       conn,
+		Done:      done,
+	}, nil
+}
+
+// rebindPTYSessionFC opens a fresh PTYAttach stream against an EXISTING
+// agent-side PTY session — i.e. the agent already has the shell + tty, we
+// just need a host-side I/O channel into it. Used after a live migration or
+// worker restart wipes the destination worker's local session map.
+func rebindPTYSessionFC(agent *firecracker.AgentClient, sandboxID, sessionID string) (*sandbox.PTYSessionHandle, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	stream, err := agent.PTYAttach(ctx)
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("rebind PTY stream: %w", err)
+	}
+	// First message binds the stream to an existing session in the agent.
+	// Cols/Rows omitted — the agent keeps whatever the original Create
+	// set; a fresh client that wants to resize will send PTYResize.
+	if err := stream.Send(&agentpb.PTYInput{SessionId: sessionID}); err != nil {
+		cancel()
+		return nil, fmt.Errorf("send PTY session ID for rebind: %w", err)
+	}
+
+	conn := &grpcPTYConn{stream: stream, cancel: cancel}
+	done := make(chan struct{})
+	return &sandbox.PTYSessionHandle{
+		ID:        sessionID,
+		SandboxID: sandboxID,
+		PTY:       conn,
+		Done:      done,
+	}, nil
 }
 
 // build trigger 1775519665

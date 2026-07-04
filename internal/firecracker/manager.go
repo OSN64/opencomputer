@@ -27,6 +27,10 @@ import (
 // Compile-time check that Manager implements sandbox.Manager.
 var _ sandbox.Manager = (*Manager)(nil)
 
+// NewFirecrackerClient is an alias for New to maintain compatibility with
+// existing manager.go references.
+var NewFirecrackerClient = New
+
 // VMInstance holds the state of a running Firecracker microVM.
 type VMInstance struct {
 	ID          string
@@ -359,7 +363,7 @@ func (m *Manager) createWithID(ctx context.Context, id string, cfg types.Sandbox
 
 	// Configure VM via API socket
 	fcClient := NewFirecrackerClient(apiSockPath)
-	if err := fcClient.WaitForSocket(5 * time.Second); err != nil {
+	if err := WaitUntilSocket(apiSockPath, 5*time.Second); err != nil {
 		cmd.Process.Kill()
 		cmd.Wait()
 		m.cleanupVM(netCfg, sandboxDir)
@@ -723,6 +727,16 @@ func (m *Manager) Count(ctx context.Context) (int, error) {
 	return len(m.vms), nil
 }
 
+// SetResourceLimits adjusts sandbox cgroup limits at runtime.
+// For Firecracker, this delegates to the in-VM agent which manages cgroups.
+func (m *Manager) SetResourceLimits(ctx context.Context, sandboxID string, maxPids int32, maxMemoryBytes, cpuMaxUsec, cpuPeriodUsec int64) error {
+	vm, err := m.getReadyVM(ctx, sandboxID)
+	if err != nil {
+		return err
+	}
+	return vm.agent.SetResourceLimits(ctx, maxPids, maxMemoryBytes, cpuMaxUsec, cpuPeriodUsec)
+}
+
 // Close stops all VMs and cleans up.
 func (m *Manager) Close() {
 	m.mu.Lock()
@@ -996,6 +1010,12 @@ func (m *Manager) DataDir() string {
 	return m.cfg.DataDir
 }
 
+// TemplateCachePath returns the local path to a cached template drive file.
+// For Firecracker, templates are cached alongside the golden snapshot.
+func (m *Manager) TemplateCachePath(templateID, filename string) string {
+	return filepath.Join(m.cfg.DataDir, "golden-snapshot", templateID, filename)
+}
+
 // ContainerName returns a human-readable name for the sandbox (for logging).
 func (m *Manager) ContainerName(id string) string {
 	return "fc-" + id
@@ -1138,6 +1158,22 @@ func (m *Manager) SyncFS(ctx context.Context, sandboxID string) error {
 		return fmt.Errorf("no agent connection for %s", sandboxID)
 	}
 	return vm.agent.SyncFS(ctx)
+}
+
+// UpdateSandboxSecret refreshes the proxy session value for one secret name.
+// Used by the secret-store-update flow to push new values to running sandboxes.
+func (m *Manager) UpdateSandboxSecret(ctx context.Context, sandboxID, secretName, value string) (bool, error) {
+	if m.secretsProxy == nil {
+		return false, nil
+	}
+	vm, err := m.getVM(sandboxID)
+	if err != nil {
+		return false, err
+	}
+	if vm.network == nil {
+		return false, nil
+	}
+	return m.secretsProxy.UpdateSecretValue(sandboxID, secretName, value), nil
 }
 
 // CleanupOrphanedProcesses kills any Firecracker processes and TAP devices

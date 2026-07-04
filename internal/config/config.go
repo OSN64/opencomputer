@@ -99,10 +99,16 @@ type Config struct {
 	DefaultSandboxCPUs     int // default vCPUs per sandbox, default 1
 	DefaultSandboxDiskMB   int // default disk quota per sandbox (MB), 0 = no quota
 
+	// VM backend selection (worker mode)
+	VMBackend string // "qemu" or "firecracker", default "qemu"
+
 	// QEMU VM configuration (worker mode)
 	KernelPath string // Path to vmlinux kernel
 	ImagesDir  string // Path to base rootfs images
 	QEMUBin    string // Path to qemu-system binary (default: "qemu-system-x86_64")
+
+	// Firecracker VM configuration (worker mode)
+	FirecrackerBin string // Path to firecracker binary (default: "firecracker")
 
 	// AWS EC2 compute pool (server mode only — for auto-scaling worker machines)
 	EC2AMI             string // Custom AMI for worker instances
@@ -351,6 +357,8 @@ func Load() (*Config, error) {
 		KernelPath:     os.Getenv("OPENSANDBOX_KERNEL_PATH"),     // default derived from DataDir
 		ImagesDir:      os.Getenv("OPENSANDBOX_IMAGES_DIR"),      // default derived from DataDir
 		QEMUBin:        envOrDefault("OPENSANDBOX_QEMU_BIN", "qemu-system-x86_64"),
+		VMBackend:      envOrDefault("OPENSANDBOX_VM_BACKEND", "qemu"),
+		FirecrackerBin: envOrDefault("OPENSANDBOX_FIRECRACKER_BIN", "firecracker"),
 
 		EC2AMI:             os.Getenv("OPENSANDBOX_EC2_AMI"),
 		EC2InstanceType:    envOrDefault("OPENSANDBOX_EC2_INSTANCE_TYPE", "c7gd.metal"),
